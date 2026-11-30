@@ -27,12 +27,27 @@ somebody — see DATA_MODEL.md), so if you don't want to attribute
 entries to a real person yet, omit both and everything is imported
 against a single auto-created placeholder user (PLACEHOLDER_EMAIL
 below), which also stands in as the historical approver. Once you've
-invited real family members, reassign it — e.g.
-UPDATE claim SET user_id = <real id> WHERE user_id = <placeholder id>;
-UPDATE "transaction" SET user_id = <real id> WHERE user_id = <placeholder id>;
-(a one-time direct correction to the bootstrap data — not something the
-app's normal claim flow ever needs, since claims are otherwise
-immutable and the ledger append-only).
+invited real family members (Users tab → invite), move it onto them with
+--reassign, run against the same export file:
+
+    python scripts/import_legacy_claims.py --input export.txt --reassign \\
+        --user-email kid@example.com --admin-email parent@example.com \\
+        --name-map "Zinnia=other-kid@example.com"          # dry run
+    ...same... --commit
+
+Each entry goes to its --name-map user (by its "(*Name)" note) or else
+--user-email; --admin-email takes over as approver/creator. Entries
+mapped to nobody stay on the placeholder, so you can reassign in several
+passes. The placeholder is deactivated once it holds nothing.
+
+If the Google Sheet mirror is on: moved transactions keep their old Tx
+IDs, which are below each tab's high-water mark, so the sync won't add
+them to an existing tab. After --commit, delete the placeholder's tab
+and the tab of every user who received entries, then run
+scripts/sync_sheet.py, which recreates and backfills those tabs. This is a
+one-time correction to the bootstrap data — not something the app's
+normal claim flow ever needs, since claims are otherwise immutable and
+the ledger append-only.
 
 Idempotent: chores are matched/reused by exact name; each imported
 claim's original_note is tagged "[legacy-import:YYYY-MM-DD:N]" and
@@ -130,6 +145,80 @@ def representative_values(earned: list) -> dict[str, int]:
     return result
 
 
+def reassign(session: Session, planned: list, admin_email: str, find_user, commit: bool) -> None:
+    """Move already-imported claims (and their payout transactions) off the
+    placeholder user onto each entry's real target, and the placeholder's
+    approver/creator role onto --admin-email. Only rows this script tagged
+    are touched, and only their user columns — never values or timestamps.
+    The placeholder is deactivated once it owns no ledger rows, so it drops
+    out of the Users list and the Google Sheet."""
+    placeholder = find_user(PLACEHOLDER_EMAIL)
+    if placeholder is None:
+        raise SystemExit(f"No placeholder user {PLACEHOLDER_EMAIL!r} — nothing to reassign.")
+    admin = find_user(admin_email) if admin_email != PLACEHOLDER_EMAIL else None
+    if admin is None and all(email == PLACEHOLDER_EMAIL for _, email, *_ in planned):
+        raise SystemExit("--reassign needs --user-email and/or --name-map (and usually --admin-email).")
+
+    moves = []  # (entry, claim, target user)
+    for entry, target_email, _timestamp, _tag, claim in planned:
+        if claim is None:
+            print(f"NOT IMPORTED yet, skipping: {entry.date} {entry.chore_name!r}")
+            continue
+        target = find_user(target_email)
+        if claim.user_id == placeholder.id and target.id != placeholder.id:
+            moves.append((entry, claim, target))
+
+    print(f"\n{'Date':<12} {'Chore':<20} {'Move to':<32} {'Amount':>8}")
+    totals: dict[str, int] = defaultdict(int)
+    for entry, claim, target in moves:
+        print(f"{entry.date.isoformat():<12} {entry.chore_name:<20} {target.email:<32} "
+              f"${claim.approved_value / 100:>6.2f}")
+        totals[target.email] += claim.approved_value
+    print("\nBalance impact:")
+    for email, cents in totals.items():
+        print(f"  {email}: +${cents / 100:.2f}")
+    if moves:
+        print(f"  {PLACEHOLDER_EMAIL}: -${sum(totals.values()) / 100:.2f}")
+    if admin is not None:
+        print(f"Approver/creator on imported rows and chores: {PLACEHOLDER_EMAIL} -> {admin.email}")
+
+    if not commit:
+        print(f"\nDry run only — {len(moves)} claim(s) NOT moved. Pass --commit to apply.")
+        return
+
+    for _entry, claim, target in moves:
+        claim.user_id = target.id
+        session.add(claim)
+        for tx in session.exec(select(Transaction).where(Transaction.claim_id == claim.id)).all():
+            tx.user_id = target.id
+            session.add(tx)
+
+    if admin is not None:
+        tagged = select(Claim).where(Claim.original_note.like("[legacy-import:%"))
+        for claim in session.exec(tagged).all():
+            if claim.submitted_by == placeholder.id:
+                claim.submitted_by = admin.id
+            if claim.resolved_by == placeholder.id:
+                claim.resolved_by = admin.id
+            session.add(claim)
+            for tx in session.exec(select(Transaction).where(Transaction.claim_id == claim.id)).all():
+                if tx.created_by == placeholder.id:
+                    tx.created_by = admin.id
+                    session.add(tx)
+        for chore in session.exec(select(Chore).where(Chore.created_by == placeholder.id)).all():
+            chore.created_by = admin.id
+            session.add(chore)
+    session.flush()
+
+    still_owns = session.exec(select(Transaction).where(Transaction.user_id == placeholder.id)).first()
+    if still_owns is None and placeholder.is_active:
+        placeholder.is_active = False
+        session.add(placeholder)
+        print(f"Deactivated {PLACEHOLDER_EMAIL} — it no longer holds any ledger rows.")
+    session.commit()
+    print(f"\nMoved {len(moves)} claim(s) and their transaction(s).")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--input", required=True, help="path to the exported text file")
@@ -166,6 +255,12 @@ def main() -> None:
         "--no-create-chores",
         action="store_true",
         help="old behaviour: import as ad-hoc claims only, never create/touch Chore rows",
+    )
+    parser.add_argument(
+        "--reassign",
+        action="store_true",
+        help=f"move already-imported entries off the placeholder {PLACEHOLDER_EMAIL!r} onto "
+        f"--user-email / --name-map (and --admin-email as approver); creates nothing new",
     )
     parser.add_argument("--commit", action="store_true", help="actually write to the database (default: dry run)")
     args = parser.parse_args()
@@ -237,6 +332,10 @@ def main() -> None:
             tag = tag_for(entry, index)
             already_imported = session.exec(select(Claim).where(Claim.original_note == tag)).first()
             planned.append((entry, target_email, timestamp, tag, already_imported))
+
+        if args.reassign:
+            reassign(session, planned, admin_email, find_user, args.commit)
+            return
 
         to_create = [p for p in planned if p[4] is None]
         already_done = [p for p in planned if p[4] is not None]
