@@ -261,3 +261,56 @@ def test_importer_timezone_flag(monkeypatch, tmp_path):
 
     with pytest.raises(SystemExit, match="Unknown --timezone"):
         _run_importer(monkeypatch, tmp_path, "--timezone", "Mars/Olympus")
+
+
+def _user(session, email, name=""):
+    from backend.models import User
+
+    user = User(email=email, name=name)
+    session.add(user)
+    session.commit()
+    session.refresh(user)
+    return user.id
+
+
+def test_importer_reassign_moves_placeholder_history(monkeypatch, tmp_path):
+    from backend.models import User
+
+    _run_importer(monkeypatch, tmp_path, "--commit")  # all on the placeholder
+    with Session(engine) as session:
+        kid = _user(session, "kid@example.com")
+        robin = _user(session, "robin@example.com")
+        parent = _user(session, "parent@example.com")
+
+    args = ("--reassign", "--user-email", "kid@example.com",
+            "--admin-email", "parent@example.com", "--name-map", "Robin=robin@example.com")
+    _run_importer(monkeypatch, tmp_path, *args)  # dry run moves nothing
+    with Session(engine) as session:
+        placeholder = session.exec(select(User).where(User.email == "unassigned@legacy-import.local")).one()
+        assert {c.user_id for c in session.exec(select(Claim)).all()} == {placeholder.id}
+
+    _run_importer(monkeypatch, tmp_path, *args, "--commit")
+    with Session(engine) as session:
+        claims = session.exec(select(Claim).order_by(Claim.id)).all()
+        txs = session.exec(select(Transaction).order_by(Transaction.id)).all()
+        chores = session.exec(select(Chore)).all()
+        placeholder = session.get(User, placeholder.id)
+
+    assert [(c.user_id, c.submitted_by, c.resolved_by) for c in claims] == [
+        (robin, parent, parent),  # "(*Robin)" entry
+        (kid, parent, parent),
+    ]
+    assert [(t.user_id, t.created_by, t.amount) for t in txs] == [(robin, parent, 35), (kid, parent, 100)]
+    assert {c.created_by for c in chores} == {parent}
+    assert placeholder.is_active is False
+
+    # Idempotent: nothing left on the placeholder, a re-run changes nothing.
+    _run_importer(monkeypatch, tmp_path, *args, "--commit")
+    with Session(engine) as session:
+        assert [t.user_id for t in session.exec(select(Transaction).order_by(Transaction.id)).all()] == [robin, kid]
+
+
+def test_importer_reassign_requires_invited_users(monkeypatch, tmp_path):
+    _run_importer(monkeypatch, tmp_path, "--commit")
+    with pytest.raises(SystemExit, match="invite them in the app first"):
+        _run_importer(monkeypatch, tmp_path, "--reassign", "--user-email", "nobody@example.com")
