@@ -7,7 +7,7 @@ import {
   listUsers,
   rejectClaim,
 } from '../api'
-import { formatCents } from '../currency'
+import { confirmLargeIncrease, formatCents } from '../currency'
 
 export default function ApprovalQueue({ symbol, onChanged }) {
   const [claims, setClaims] = useState(null)
@@ -63,9 +63,12 @@ function PendingClaim({ claim, symbol, onActed }) {
   const [note, setNote] = useState('')
   const [error, setError] = useState(null)
 
-  const act = async (fn) => {
+  // proceed: optional check run first; returning false (e.g. the admin
+  // backed out of a confirm) cancels without calling the API.
+  const act = async (fn, proceed = () => true) => {
     try {
       const value = Math.round(parseFloat(valueText) * 100)
+      if (!proceed(value)) return
       await fn(value)
       onActed()
     } catch (e) {
@@ -108,7 +111,10 @@ function PendingClaim({ claim, symbol, onActed }) {
         />
         <button
           onClick={() =>
-            act((value) => approveClaim(claim.id, { approved_value: value, note: note || null }))
+            act(
+              (value) => approveClaim(claim.id, { approved_value: value, note: note || null }),
+              (value) => confirmLargeIncrease(claim.original_value, value, symbol),
+            )
           }
           className="rounded bg-accent px-3 py-1 text-sm font-semibold text-white hover:opacity-90"
         >
