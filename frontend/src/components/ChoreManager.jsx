@@ -6,7 +6,7 @@ import {
   listUsers,
   updateChore,
 } from '../api'
-import { formatCents } from '../currency'
+import { confirmLargeIncrease, formatCents } from '../currency'
 
 const WEEKDAYS = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun']
 
@@ -80,9 +80,12 @@ export default function ChoreManager({ symbol }) {
   const submit = async (event) => {
     event.preventDefault()
     setError(null)
+    const payload = toPayload(form)
+    const stored = editingId && chores.find((chore) => chore.id === editingId)
+    if (stored && !confirmLargeIncrease(stored.value, payload.value, symbol)) return
     try {
-      if (editingId) await updateChore(editingId, toPayload(form))
-      else await createChore(toPayload(form))
+      if (editingId) await updateChore(editingId, payload)
+      else await createChore(payload)
       setForm(EMPTY_FORM)
       setEditingId(null)
       refresh()
